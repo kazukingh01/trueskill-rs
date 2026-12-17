@@ -1,0 +1,14 @@
+[package]
+name = "trueskill-rs"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "trueskill_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libm = "0.2"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+statrs = "0.19"
+thiserror = "2"
