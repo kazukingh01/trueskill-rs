@@ -1,6 +1,7 @@
 """rate_series が、試合ごとに rate を呼んだ時・Python の trueskill と同じ結果になる事を確かめる。"""
 
 import random
+import warnings
 
 import pytest
 import trueskill
@@ -332,3 +333,90 @@ def test_invalid_adjustments_raise_with_the_row(kwargs, message):
     with pytest.raises(ValueError) as error:
         trueskill_rs.TrueSkill().rate_series([0, 0, 1, 1], ["a", "b", ["a", "c"], "b"], [0, 1, 0, 1], **kwargs)
     assert message in str(error.value)
+
+
+def merged(prior, posteriors, widen=0.0):
+    """同じ事前の強さ (sigma を widen だけ広げたもの) から別々に更新した結果を、情報の掛け合わせで 1 つにした (mu, sigma)。"""
+    pi0 = 1.0 / (prior[1] ** 2 + widen**2)
+    tau0 = prior[0] * pi0
+    pi = pi0 + sum(1.0 / s**2 - pi0 for _, s in posteriors)
+    tau = tau0 + sum(m / s**2 - tau0 for m, s in posteriors)
+    return tau / pi, pi**-0.5
+
+
+SHARED_TEAMS = [["h1", "T"], ["h2", "U"], ["h3", "T"], ["h4", "V"], ["h5", "T"]]
+SHARED_RANKS = [1, 2, 3, 4, 5]
+SHARED_START = {"T": (3.0, 2.0), "U": (0.0, 2.0), "V": (-1.0, 1.0), "h1": (25.0, 6.0), "h3": (28.0, 4.0)}
+
+
+def copies_of_the_shared(env, **kwargs):
+    """SHARED_TEAMS の T を、チームごとに別の人 (T0, T1, T2。開始時の強さは同じ) にして計算した結果。"""
+    teams = [[team[0], f"T{k // 2}" if team[1] == "T" else team[1]] for k, team in enumerate(SHARED_TEAMS)]
+    start = SHARED_START | {f"T{k}": SHARED_START["T"] for k in range(3)}
+    return env.rate_series(["m"] * 5, teams, SHARED_RANKS, ratings=start, **kwargs)
+
+
+def test_a_shared_player_is_updated_once_with_the_information_of_all_his_teams():
+    env = trueskill_rs.TrueSkill()
+    rated = env.rate_series(["m"] * 5, SHARED_TEAMS, SHARED_RANKS, ratings=SHARED_START, shared_players=True)
+    apart = copies_of_the_shared(env)
+    assert rated["T"] == pytest.approx(merged(SHARED_START["T"], [apart["T0"], apart["T1"], apart["T2"]], widen=env.tau))
+    for other in ("h1", "h2", "h3", "h4", "h5", "U", "V"):
+        assert rated[other] == apart[other]
+    assert rated["T"][1] < min(apart[f"T{k}"][1] for k in range(3))
+    assert apart["T0"][0] > 3.0 > apart["T2"][0]
+
+
+def test_a_shared_player_is_widened_by_tau_and_sigma_add_only_once():
+    env = trueskill_rs.TrueSkill(tau=0.7)
+    sigma_add = [[0.0, 1.5], [0.4, 0.0], [0.0, 1.5], [0.0, 0.2], [0.0, 1.5]]
+    rated = env.rate_series(["m"] * 5, SHARED_TEAMS, SHARED_RANKS, ratings=SHARED_START, sigma_add=sigma_add, shared_players=True)
+    apart = copies_of_the_shared(env, sigma_add=sigma_add)
+    widen = (0.7**2 + 1.5**2) ** 0.5
+    assert rated["T"] == pytest.approx(merged(SHARED_START["T"], [apart["T0"], apart["T1"], apart["T2"]], widen=widen))
+    assert rated["T"] != pytest.approx(merged(SHARED_START["T"], [apart["T0"], apart["T1"], apart["T2"]], widen=0.7))
+    assert rated["h2"] == apart["h2"]
+
+
+def test_a_shared_player_carries_the_merged_rating_into_the_next_match():
+    env = trueskill_rs.TrueSkill()
+    match_ids = ["m1"] * 5 + ["m2"] * 2
+    teams = SHARED_TEAMS + [["h1", "T"], ["h2", "U"]]
+    ranks = SHARED_RANKS + [2, 1]
+    rated, before = env.rate_series(match_ids, teams, ranks, ratings=SHARED_START, return_before=True, shared_players=True)
+    first = env.rate_series(["m1"] * 5, SHARED_TEAMS, SHARED_RANKS, ratings=SHARED_START, shared_players=True)
+    assert [row[1] for row in before[:5:2]] == [SHARED_START["T"]] * 3
+    assert before[5] == [first["h1"], first["T"]]
+    second = env.rate_series(["m2"] * 2, teams[5:], ranks[5:], ratings=first)
+    assert {player: rated[player] for player in second} == second
+    assert {player: rated[player] for player in ("h3", "h4", "h5", "V")} == {player: first[player] for player in ("h3", "h4", "h5", "V")}
+
+
+def test_shared_players_changes_nothing_when_nobody_is_shared():
+    match_ids, teams, ranks = team_series(4)
+    env = trueskill_rs.TrueSkill()
+    assert env.rate_series(match_ids, teams, ranks, shared_players=True) == env.rate_series(match_ids, teams, ranks)
+
+
+def test_a_player_in_two_teams_is_rejected_unless_shared_and_never_twice_in_a_team():
+    env = trueskill_rs.TrueSkill()
+    with pytest.raises(ValueError, match="row 2: player .* appears twice in game"):
+        env.rate_series(["m"] * 5, SHARED_TEAMS, SHARED_RANKS)
+    with pytest.raises(ValueError, match="row 1: player .* appears twice in game"):
+        env.rate_series(["m"] * 2, [["a", "T"], ["b", "T", "T"]], [1, 2], shared_players=True)
+    with pytest.raises(ValueError, match="row 2: player .* has different sigma_add in game"):
+        env.rate_series(
+            ["m"] * 5, SHARED_TEAMS, SHARED_RANKS, shared_players=True,
+            sigma_add=[[0.0, 1.0], [0.0, 0.0], [0.0, 2.0], [0.0, 0.0], [0.0, 1.0]],
+        )
+
+
+def test_a_warning_tells_that_a_player_was_shared():
+    env = trueskill_rs.TrueSkill()
+    with pytest.warns(UserWarning, match="more than one team of the same game"):
+        env.rate_series(["m"] * 5, SHARED_TEAMS, SHARED_RANKS, shared_players=True)
+    match_ids, teams, ranks = team_series(4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        env.rate_series(match_ids, teams, ranks, shared_players=True)
+        env.rate_series(["m1", "m1", "m2", "m2"], [["a", "T"], ["b", "U"], ["c", "T"], ["d", "U"]], [1, 2, 1, 2], shared_players=True)

@@ -4,7 +4,7 @@ pub mod gaussian;
 pub mod rate;
 pub mod series;
 
-use pyo3::exceptions::{PyFloatingPointError, PyValueError};
+use pyo3::exceptions::{PyFloatingPointError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -121,7 +121,7 @@ impl PyTrueSkill {
     }
 
     /// rate_series(match_ids, teams, ranks, ratings=None, min_delta=0.0001, return_before=False,
-    ///             sigma_add=None, beta_add=None, weights=None)
+    ///             sigma_add=None, beta_add=None, weights=None, shared_players=False)
     ///
     /// 時系列に並んだ試合を先頭から順に更新し、{player_id: (mu, sigma)} を返す。
     /// 1 行は「ある試合に出た 1 チーム」で、match_ids・teams・ranks は同じ長さの列 (list, numpy, polars など)。
@@ -142,7 +142,13 @@ impl PyTrueSkill {
     /// weights は、その行の試合でのメンバーの参加の度合い (rate の weights と同じ)。teams の行と同じ形で、
     /// 1 人だけの行は数値 1 つでもよい。省略時は全員 1。チームの出来はメンバーの出来に度合いを掛けた和になり、
     /// 度合いの小さいメンバーほど更新が小さい。min_delta 未満の値は min_delta に上げる。
-    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None))]
+    /// shared_players=True の時は、同じ player_id が 1 試合の複数のチームに出てよい (同じチームに 2 回は不可)。
+    /// その player は、出ているチームごとに「そのチームにだけ出ている」として試合を計算し、チームごとの結果から
+    /// 得た情報を全て掛け合わせて 1 回で更新する (同じ player を通じたチームどうしの出来の相関は、その試合の
+    /// 計算では無視する近似)。その player の sigma_add は、同じ試合のどの行でも同じ値である事。
+    /// 実際に複数のチームに出ている player がいた時は UserWarning を出す。
+    /// 既定 (False) では、同じ player_id が 1 試合に 2 回出るとエラーにする。
+    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false))]
     #[allow(clippy::too_many_arguments)]
     fn rate_series<'py>(
         &self,
@@ -156,6 +162,7 @@ impl PyTrueSkill {
         sigma_add: Option<&Bound<'py, PyAny>>,
         beta_add: Option<&Bound<'py, PyAny>>,
         weights: Option<&Bound<'py, PyAny>>,
+        shared_players: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let env = self.env();
         let game_numbers = Numbering::new(py);
@@ -203,6 +210,14 @@ impl PyTrueSkill {
                     .collect::<PyResult<_>>()
             })
             .transpose()?;
+        if shared_players && has_shared_player(&games, &members, players.numbers.len()) {
+            PyErr::warn(
+                py,
+                &py.get_type::<PyUserWarning>(),
+                c"rate_series: a player is in more than one team of the same game; the results of the teams are merged (shared_players=True)",
+                1,
+            )?;
+        }
         let before = py.detach(|| {
             env.rate_series(
                 &games,
@@ -213,6 +228,7 @@ impl PyTrueSkill {
                 sigma_add.as_deref(),
                 beta_add.as_deref(),
                 weights.as_deref(),
+                shared_players,
             )
         })?;
         let result = PyDict::new(py);
@@ -229,6 +245,20 @@ impl PyTrueSkill {
             .collect();
         Ok((result, before).into_pyobject(py)?.into_any())
     }
+}
+
+/// 同じ試合の 2 つ以上の行に出ている人がいるか。`games`・`teams` は `rate_series` の引数、`players` は人の数。
+fn has_shared_player(games: &[usize], teams: &[Vec<usize>], players: usize) -> bool {
+    let mut seen: Vec<Option<(usize, usize)>> = vec![None; players];
+    for (row, (&game, team)) in games.iter().zip(teams).enumerate() {
+        for &player in team {
+            if seen[player].is_some_and(|(g, r)| g == game && r != row) {
+                return true;
+            }
+            seen[player] = Some((game, row));
+        }
+    }
+    false
 }
 
 #[pymodule]
