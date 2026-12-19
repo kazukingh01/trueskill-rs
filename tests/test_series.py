@@ -26,8 +26,8 @@ def series(seed, matches=200, players=80, tie_rate=0.05):
     return match_ids, player_ids, ranks
 
 
-def one_by_one(env, match_ids, player_ids, ranks, ratings=None):
-    """試合ごとに env.rate を呼んで更新した {player_id: (mu, sigma)}。"""
+def one_by_one(env, match_ids, player_ids, ranks, ratings=None, weights=None):
+    """試合ごとに env.rate を呼んで更新した {player_id: (mu, sigma)}。weights は行ごとの、メンバーごとの参加の度合い。"""
     current = dict(ratings or {})
     start = 0
     while start < len(match_ids):
@@ -35,7 +35,10 @@ def one_by_one(env, match_ids, player_ids, ranks, ratings=None):
         while end < len(match_ids) and match_ids[end] == match_ids[start]:
             end += 1
         teams = [team if isinstance(team, list) else [team] for team in player_ids[start:end]]
-        rated = env.rate([[current.get(i, (env.mu, env.sigma)) for i in team] for team in teams], ranks[start:end])
+        rated = env.rate(
+            [[current.get(i, (env.mu, env.sigma)) for i in team] for team in teams], ranks[start:end],
+            weights=None if weights is None else weights[start:end],
+        )
         current.update({i: rating for team, group in zip(teams, rated) for i, rating in zip(team, group)})
         start = end
     members = [i for team in player_ids for i in (team if isinstance(team, list) else [team])]
@@ -287,9 +290,33 @@ def test_a_huge_beta_add_takes_the_team_out_of_the_match():
     assert without_d["c"][0] < softened["c"][0] < full["c"][0]
 
 
+def test_weights_same_as_calling_rate_with_the_weights_of_each_match():
+    env = trueskill_rs.TrueSkill()
+    match_ids, teams, ranks = team_series(21)
+    rng = random.Random(4)
+    weights = [[rng.choice([1.0, 0.7, 0.25]) for _ in (team if isinstance(team, list) else [team])] for team in teams]
+    given = [w[0] if isinstance(team, str) and rng.random() < 0.5 else w for team, w in zip(teams, weights)]
+    assert any(isinstance(w, float) for w in given) and any(isinstance(w, list) and len(w) == 3 for w in given)
+    result = env.rate_series(match_ids, teams, ranks, weights=given)
+    assert_same(result, one_by_one(env, match_ids, teams, ranks, weights=weights))
+    plain = env.rate_series(match_ids, teams, ranks)
+    assert any(result[i] != pytest.approx(plain[i]) for i in plain)
+    assert_same(env.rate_series(match_ids, teams, ranks, weights=[[1.0] * len(w) for w in weights]), plain)
+
+
+def test_a_member_with_a_smaller_weight_is_updated_less():
+    env = trueskill_rs.TrueSkill()
+    args = (["m", "m"], [["a", "x"], ["b", "y"]], [0, 1])
+    full = env.rate_series(*args)
+    part = env.rate_series(*args, weights=[[1.0, 0.25], [1.0, 1.0]])
+    assert 25.0 < part["x"][0] < full["x"][0] and full["x"][1] < part["x"][1] < env.sigma
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
+        ({"weights": [1.0, 1.0, 1.0]}, "one value for each row"),
+        ({"weights": [1.0, 1.0, [1.0], 1.0]}, "row 2 (game 1): weights must have the same shape"),
         ({"sigma_add": [0.0, 0.0, 0.0]}, "one value for each row"),
         ({"beta_add": [0.0]}, "one value for each row"),
         ({"sigma_add": [0.0, 0.0, [0.0], 0.0]}, "row 2 (game 1): sigma_add must have the same shape"),

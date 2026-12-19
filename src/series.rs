@@ -10,7 +10,8 @@ impl TrueSkill {
     /// - 同じ試合の行は連続している事。試合は並んでいる順に処理する。
     /// - 1 試合は 2 チーム以上、1 チームは 1 人以上で、同じ人が 1 試合に 2 回出ない事。
     ///
-    /// - `sigma_add`・`beta_add`: `rate_adjusted` の同名の引数を行ごとに並べたもの (`sigma_add` は `teams` と同じ形)。
+    /// - `sigma_add`・`beta_add`・`weights`: `rate_adjusted` の同名の引数を行ごとに並べたもの
+    ///   (`sigma_add` と `weights` は `teams` と同じ形)。
     ///
     /// 戻り値は行ごとの、その試合で更新する前の強さ (並びは `teams` の行のメンバーと同じ)。
     /// 設定の tau と `sigma_add` はまだ足されていない値である。
@@ -27,12 +28,16 @@ impl TrueSkill {
         min_delta: f64,
         sigma_add: Option<&[Vec<f64>]>,
         beta_add: Option<&[f64]>,
+        weights: Option<&[Vec<f64>]>,
     ) -> Result<Vec<Vec<Rating>>, Error> {
         let invalid = |message: String| Err(Error::InvalidInput(message));
         if sigma_add.is_some_and(|s| s.len() != games.len())
             || beta_add.is_some_and(|b| b.len() != games.len())
+            || weights.is_some_and(|w| w.len() != games.len())
         {
-            return invalid("sigma_add and beta_add must have one value for each row".to_string());
+            return invalid(
+                "sigma_add, beta_add and weights must have one value for each row".to_string(),
+            );
         }
         if games.len() != teams.len() || games.len() != ranks.len() {
             return invalid(format!(
@@ -81,7 +86,7 @@ impl TrueSkill {
             let adjusted = self.rate_adjusted(
                 &groups,
                 Some(&ranks[rows.clone()]),
-                None,
+                weights.map(|w| &w[rows.clone()]),
                 min_delta,
                 sigma_add.map(|s| &s[rows.clone()]),
                 beta_add.map(|b| &b[rows.clone()]),

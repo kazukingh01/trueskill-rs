@@ -65,6 +65,19 @@ impl<'py> Numbering<'py> {
     }
 }
 
+/// 行ごとの、メンバーごとの数値。1 人だけの行は数値 1 つでもよい。
+fn per_member(rows: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+    rows.try_iter()?
+        .map(|row| {
+            let row = row?;
+            match row.extract::<f64>() {
+                Ok(value) => Ok(vec![value]),
+                Err(_) => row.try_iter()?.map(|value| value?.extract()).collect(),
+            }
+        })
+        .collect()
+}
+
 #[pymethods]
 impl PyTrueSkill {
     #[new]
@@ -108,7 +121,7 @@ impl PyTrueSkill {
     }
 
     /// rate_series(match_ids, teams, ranks, ratings=None, min_delta=0.0001, return_before=False,
-    ///             sigma_add=None, beta_add=None)
+    ///             sigma_add=None, beta_add=None, weights=None)
     ///
     /// 時系列に並んだ試合を先頭から順に更新し、{player_id: (mu, sigma)} を返す。
     /// 1 行は「ある試合に出た 1 チーム」で、match_ids・teams・ranks は同じ長さの列 (list, numpy, polars など)。
@@ -126,7 +139,10 @@ impl PyTrueSkill {
     ///   1 人だけの行は数値 1 つでもよい。広がった分は更新後の sigma に残る。
     /// - beta_add: その試合でのチームの出来のぶれに足す量 (分散の和)。行ごとに数値 1 つ。強さの sigma は
     ///   広げず、結果がそのチームと相手の両方に効く度合いを下げる。
-    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None))]
+    /// weights は、その行の試合でのメンバーの参加の度合い (rate の weights と同じ)。teams の行と同じ形で、
+    /// 1 人だけの行は数値 1 つでもよい。省略時は全員 1。チームの出来はメンバーの出来に度合いを掛けた和になり、
+    /// 度合いの小さいメンバーほど更新が小さい。min_delta 未満の値は min_delta に上げる。
+    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None))]
     #[allow(clippy::too_many_arguments)]
     fn rate_series<'py>(
         &self,
@@ -139,6 +155,7 @@ impl PyTrueSkill {
         return_before: bool,
         sigma_add: Option<&Bound<'py, PyAny>>,
         beta_add: Option<&Bound<'py, PyAny>>,
+        weights: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let env = self.env();
         let game_numbers = Numbering::new(py);
@@ -177,19 +194,8 @@ impl PyTrueSkill {
                 }
             }
         }
-        let sigma_add: Option<Vec<Vec<f64>>> = sigma_add
-            .map(|rows| {
-                rows.try_iter()?
-                    .map(|row| {
-                        let row = row?;
-                        match row.extract::<f64>() {
-                            Ok(value) => Ok(vec![value]),
-                            Err(_) => row.try_iter()?.map(|value| value?.extract()).collect(),
-                        }
-                    })
-                    .collect::<PyResult<_>>()
-            })
-            .transpose()?;
+        let sigma_add = sigma_add.map(per_member).transpose()?;
+        let weights = weights.map(per_member).transpose()?;
         let beta_add: Option<Vec<f64>> = beta_add
             .map(|rows| {
                 rows.try_iter()?
@@ -206,6 +212,7 @@ impl PyTrueSkill {
                 min_delta,
                 sigma_add.as_deref(),
                 beta_add.as_deref(),
+                weights.as_deref(),
             )
         })?;
         let result = PyDict::new(py);
