@@ -169,6 +169,7 @@ impl PyTrueSkill {
             beta_add,
             weights,
             shared_players,
+            |_, _| Ok(()),
         )
     }
 }
@@ -194,6 +195,7 @@ fn rate_with<S: RatingSystem + Sync>(
 }
 
 /// `rate_series` の本体。`env` はどの仕組みで更新するか、`start` は `ratings` に無い player の (mu, sigma)。
+/// `prepare` は、更新を始める前に (行ごとのメンバーの番号, 番号ごとの player) を受けて player を整える。
 #[allow(clippy::too_many_arguments)]
 fn rate_series_with<'py, S: RatingSystem + Sync>(
     py: Python<'py>,
@@ -209,6 +211,7 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
     beta_add: Option<&Bound<'py, PyAny>>,
     weights: Option<&Bound<'py, PyAny>>,
     shared_players: bool,
+    prepare: impl FnOnce(&[Vec<usize>], &mut [S::Player]) -> PyResult<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let game_numbers = Numbering::new(py);
     let games: Vec<usize> = match_ids
@@ -246,6 +249,7 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
             }
         }
     }
+    prepare(&members, &mut current)?;
     let sigma_add = sigma_add.map(per_member).transpose()?;
     let weights = weights.map(per_member).transpose()?;
     let beta_add: Option<Vec<f64>> = beta_add
@@ -300,6 +304,11 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
 /// - transfer_speed: sigma を広げる時 (tau・sigma_add) に、覚えている出来を正規分布の側へまとめる速さ (論文の ρ)。0 以上。
 ///   0 ならまとめずに重みだけ減らし、inf なら sigma を広げるたびに全てまとめる (出来を覚えない)。
 /// - max_history: 覚えておく出来の数。超えたら古い順に正規分布の側へまとめる。None は上限なし。
+/// - max_history_by_member: チームの中の位置ごとの max_history (None は上限なし)。渡した時は `rate_series` の
+///   teams の全ての行がこの長さである事。player は、出ている位置の数だけ覚える (max_history は使わない)。
+///   同じ player が、数の違う位置に出ていればエラーにする。`rate` には効かない (1 回の勝負では覚えた出来を使わない)。
+/// - solver: 方程式の解き方。"bisection" (範囲を半分ずつに絞る) か "newton" (ニュートン法。速い)。
+///   どちらも同じ幅 (1e-11) まで詰めるので、答えはその幅の中で一致する。
 #[pyclass(name = "EloMMR", frozen, get_all)]
 struct PyEloMmr {
     mu: f64,
@@ -308,7 +317,14 @@ struct PyEloMmr {
     tau: f64,
     transfer_speed: f64,
     max_history: Option<usize>,
+    max_history_by_member: Option<Vec<Option<usize>>>,
+    solver: String,
 }
+
+const SOLVERS: [(&str, elo_mmr::Solver); 2] = [
+    ("bisection", elo_mmr::Solver::Bisection),
+    ("newton", elo_mmr::Solver::Newton),
+];
 
 impl PyEloMmr {
     fn env(&self) -> elo_mmr::EloMmr {
@@ -319,14 +335,54 @@ impl PyEloMmr {
             tau: self.tau,
             transfer_speed: self.transfer_speed,
             max_history: self.max_history,
+            solver: SOLVERS
+                .iter()
+                .find(|(name, _)| *name == self.solver)
+                .expect("solver is checked in new")
+                .1,
         }
+    }
+
+    /// `max_history_by_member` を player に配る。`members` は行ごとのメンバーの番号。
+    fn limit_history(
+        &self,
+        members: &[Vec<usize>],
+        players: &mut [elo_mmr::Player],
+    ) -> PyResult<()> {
+        let Some(limits) = &self.max_history_by_member else {
+            return Ok(());
+        };
+        let mut position_of = vec![usize::MAX; players.len()];
+        for (row, team) in members.iter().enumerate() {
+            if team.len() != limits.len() {
+                return Err(PyValueError::new_err(format!(
+                    "row {row}: the team has {} members but max_history_by_member has {}",
+                    team.len(),
+                    limits.len()
+                )));
+            }
+            for (position, &player) in team.iter().enumerate() {
+                let first = position_of[player];
+                if first != usize::MAX && limits[first] != limits[position] {
+                    return Err(PyValueError::new_err(format!(
+                        "row {row}: a player is at positions {first} and {position}, which differ in max_history_by_member"
+                    )));
+                }
+                if first == usize::MAX {
+                    position_of[player] = position;
+                    players[player] = players[player].clone().remembering(limits[position]);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[pymethods]
 impl PyEloMmr {
     #[new]
-    #[pyo3(signature = (mu=rate::MU, sigma=rate::SIGMA, beta=rate::BETA, tau=rate::TAU, transfer_speed=1.0, max_history=None))]
+    #[pyo3(signature = (mu=rate::MU, sigma=rate::SIGMA, beta=rate::BETA, tau=rate::TAU, transfer_speed=1.0, max_history=None, max_history_by_member=None, solver="bisection".to_string()))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mu: f64,
         sigma: f64,
@@ -334,9 +390,17 @@ impl PyEloMmr {
         tau: f64,
         transfer_speed: f64,
         max_history: Option<usize>,
+        max_history_by_member: Option<Vec<Option<usize>>>,
+        solver: String,
     ) -> PyResult<Self> {
         if transfer_speed.is_nan() || transfer_speed < 0.0 {
             return Err(PyValueError::new_err("transfer_speed must not be negative"));
+        }
+        if !SOLVERS.iter().any(|(name, _)| *name == solver) {
+            return Err(PyValueError::new_err(format!(
+                "solver must be one of {:?}",
+                SOLVERS.map(|(name, _)| name)
+            )));
         }
         Ok(PyEloMmr {
             mu,
@@ -345,6 +409,8 @@ impl PyEloMmr {
             tau,
             transfer_speed,
             max_history,
+            max_history_by_member,
+            solver,
         })
     }
 
@@ -397,6 +463,7 @@ impl PyEloMmr {
             beta_add,
             weights,
             shared_players,
+            |members, players| self.limit_history(members, players),
         )
     }
 }

@@ -17,8 +17,15 @@ def tanh_width(deviation):
     return 2 * math.sqrt(3) * deviation / math.pi
 
 
+# ID の頭文字ごとの、チームの中の位置 (`team_series` の並び)。
+POSITIONS = "hj"
+
+
 class Reference:
-    """EloMMR.rate_series の式。players は ID → [正規分布の mu, 正規分布の重み, 覚えている出来 [(出来, arg, out)], mu, sigma]。"""
+    """EloMMR.rate_series の式。players は ID → [正規分布の mu, 正規分布の重み, 覚えている出来 [(出来, arg, out)], mu, sigma]。
+
+    覚えておく数は、max_history_by_member が有れば ID の頭文字の位置 (`POSITIONS`) の値、無ければ max_history。
+    """
 
     def __init__(self, env, ratings):
         self.env = env
@@ -74,7 +81,8 @@ class Reference:
                 precision += 1 / variance
             player[3] = brentq(lambda s: self.pull(player, s), -1e9, 1e9, xtol=1e-13)
             player[4] = precision**-0.5
-            while env.max_history is not None and len(player[2]) > env.max_history:
+            limit = env.max_history if env.max_history_by_member is None else env.max_history_by_member[POSITIONS.index(i[0])]
+            while limit is not None and len(player[2]) > limit:
                 p, arg, out = player[2].pop(0)
                 weight = player[1] + arg * out * 6 / math.pi**2
                 force = player[1] * (player[3] - player[0]) + out * math.tanh((player[3] - p) * arg)
@@ -120,16 +128,64 @@ def by_reference(env, rows, ratings, min_delta=1e-4):
     return reference.ratings()
 
 
+@pytest.mark.parametrize("solver", ["bisection", "newton"])
 @pytest.mark.parametrize("seed", range(12))
 @pytest.mark.parametrize(("tau", "transfer_speed", "max_history"), [(0.0, 1.0, None), (0.3, 1.0, None), (0.3, 0.0, None), (0.3, INF, None), (0.3, 2.5, 3), (0.0, 1.0, 1)])
-def test_rate_series_matches_the_formula(seed, tau, transfer_speed, max_history):
+def test_rate_series_matches_the_formula(seed, tau, transfer_speed, max_history, solver):
     rows, ratings = team_series(seed)
-    env = trueskill_rs.EloMMR(beta=BETA, tau=tau, transfer_speed=transfer_speed, max_history=max_history)
+    env = trueskill_rs.EloMMR(beta=BETA, tau=tau, transfer_speed=transfer_speed, max_history=max_history, solver=solver)
     rated = env.rate_series(**rows, ratings=ratings)
     expected = by_reference(env, rows, ratings)
     used = [i for i in ratings if i in rated]
     assert len(used) > 20
     assert flat([[rated[i] for i in used]]) == pytest.approx(flat([[expected[i] for i in used]]), rel=1e-7, abs=1e-7)
+
+
+def test_the_solvers_give_the_same_answer_by_different_steps():
+    """newton は bisection と同じ根を、別の手順で求める (止める幅の中で一致し、ビットまでは一致しない)。"""
+    rows, ratings = team_series(3, games=120)
+    by_solver = {solver: trueskill_rs.EloMMR(beta=BETA, tau=0.3, solver=solver) for solver in ("bisection", "newton")}
+    rated = {solver: env.rate_series(**rows, ratings=ratings) for solver, env in by_solver.items()}
+    assert rated["bisection"] == trueskill_rs.EloMMR(beta=BETA, tau=0.3).rate_series(**rows, ratings=ratings)
+    assert flat([list(rated["newton"].values())]) == pytest.approx(flat([list(rated["bisection"].values())]), rel=1e-9, abs=1e-9)
+    assert rated["newton"] != rated["bisection"]
+    groups = [[(40.0, 2.0), (1.0, 0.5)], [(20.0, 6.0)], [(25.0, 3.0)], [(31.0, 1.0)]]
+    one = {solver: env.rate(groups, [4, 1, 2, 2], [[1.0, 0.5], [1.0], [1.0], [1.0]]) for solver, env in by_solver.items()}
+    assert flat(one["newton"]) == pytest.approx(flat(one["bisection"]), rel=1e-9, abs=1e-9) and one["newton"] != one["bisection"]
+
+
+@pytest.mark.parametrize("solver", ["bisection", "newton"])
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("limits", [[None, 0], [0, None], [2, 5], [0, 0]])
+def test_each_position_of_the_team_remembers_its_own_number_of_performances(seed, limits, solver):
+    rows, ratings = team_series(seed, jockeys=12)
+    assert {len(team) for team in rows["teams"]} == {2}
+    env = trueskill_rs.EloMMR(beta=BETA, tau=0.3, max_history=7, max_history_by_member=limits, solver=solver)
+    rated = env.rate_series(**rows, ratings=ratings)
+    expected = by_reference(env, rows, ratings)
+    used = [i for i in ratings if i in rated]
+    assert len(used) > 20
+    assert flat([[rated[i] for i in used]]) == pytest.approx(flat([[expected[i] for i in used]]), rel=1e-7, abs=1e-7)
+    if limits[0] == limits[1]:
+        assert rated == trueskill_rs.EloMMR(beta=BETA, tau=0.3, max_history=limits[0], solver=solver).rate_series(**rows, ratings=ratings)
+    else:
+        for scalar in (*limits, 7):
+            other = trueskill_rs.EloMMR(beta=BETA, tau=0.3, max_history=scalar, solver=solver).rate_series(**rows, ratings=ratings)
+            assert flat([[rated[i] for i in used]]) != pytest.approx(flat([[other[i] for i in used]]), rel=1e-7, abs=1e-7)
+
+
+def test_the_positions_of_max_history_by_member_must_fit_the_teams():
+    env = trueskill_rs.EloMMR(beta=BETA, max_history_by_member=[None, 0, 0])
+    assert (env.max_history_by_member, env.max_history) == ([None, 0, 0], None)
+    assert trueskill_rs.EloMMR().max_history_by_member is None
+    games, ranks = ["g", "g", "k", "k"], [1, 2, 1, 2]
+    with pytest.raises(ValueError, match="row 1: the team has 2 members but max_history_by_member has 3"):
+        env.rate_series(games, [["a", "x", "y"], ["b", "x"], ["a", "x", "y"], ["b", "x", "y"]], ranks, shared_players=True)
+    with pytest.raises(ValueError, match="row 2: a player is at positions 1 and 0"):
+        env.rate_series(games, [["a", "x", "y"], ["b", "z", "w"], ["x", "a", "y"], ["b", "z", "w"]], ranks)
+    swapped = env.rate_series(games, [["a", "x", "y"], ["b", "z", "w"], ["a", "y", "x"], ["b", "w", "z"]], ranks)
+    assert swapped["a"][0] > 25.0 > swapped["b"][0]
+    assert flat(env.rate([[(25.0, 3.0)], [(25.0, 3.0)]])) == flat(trueskill_rs.EloMMR(beta=BETA).rate([[(25.0, 3.0)], [(25.0, 3.0)]]))
 
 
 def test_before_is_the_rating_before_each_game():
@@ -292,6 +348,9 @@ def test_the_settings_and_the_wrong_input():
     env = trueskill_rs.EloMMR()
     assert (env.mu, env.sigma, env.beta, env.tau, env.transfer_speed) == pytest.approx((25.0, 25.0 / 3.0, 25.0 / 6.0, 25.0 / 300.0, 1.0))
     assert env.max_history is None and not hasattr(env, "draw_probability")
+    assert env.solver == "bisection" and trueskill_rs.EloMMR(solver="newton").solver == "newton"
+    with pytest.raises(ValueError, match="solver must be one of"):
+        trueskill_rs.EloMMR(solver="secant")
     assert env.rate_series(["g", "g"], ["a", "b"], [1, 2])["a"][0] > 25.0
     with pytest.raises(ValueError):
         env.rate([[(25.0, 3.0)]])
