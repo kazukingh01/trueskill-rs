@@ -2,6 +2,61 @@
 
 use crate::rate::{Error, Rating, RatingSystem};
 
+/// チームの一部のメンバー (元) の強さを、別のメンバー (受け手) の始めの強さへ渡す指定。
+///
+/// 元のメンバーは「受け手がどれだけ強く始まるか」を表す値で、次のように扱う。
+/// - `rows` が true の行では、試合の前に、受け手 (チームの `to` 番め) の mu に Σ `from[位置]` × 元の mu を足す。
+/// - 元 (`from` が 0 でない位置) の mu は、どの行でもチームの強さの平均に足さない (受け手に渡し済みのため)。
+///   sigma はチームの分散に入り、結果からの更新は参加の度合い (`weights`) に応じて受ける。
+/// - `by_sigma` が (始めの sigma, 底の sigma) の時、元の参加の度合いに
+///   (受け手の今の sigma² − 底²) ÷ (始め² − 底²) を 0〜1 に収めて掛ける (受け手の sigma は、tau と `sigma_add` を足す前の値)。
+///
+/// 全ての行のチームは `from` と同じ長さである事。`from[to]` は 0、`rows` は行の数、始めの sigma > 底の sigma ≥ 0 である事。
+pub struct Inherit<'a> {
+    pub to: usize,
+    pub from: &'a [f64],
+    pub rows: &'a [bool],
+    pub by_sigma: Option<(f64, f64)>,
+}
+
+impl Inherit<'_> {
+    fn sources(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.from
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, share)| share != 0.0)
+    }
+
+    fn check(&self, rows: usize, teams: &[Vec<usize>]) -> Result<(), Error> {
+        let invalid = |message: String| Err(Error::InvalidInput(message));
+        if self.to >= self.from.len() || self.from[self.to] != 0.0 {
+            return invalid("inherit: `to` must be a position whose `from` is 0".to_string());
+        }
+        if self.from.iter().any(|share| !share.is_finite()) {
+            return invalid("inherit: `from` must be finite".to_string());
+        }
+        if self.rows.len() != rows {
+            return invalid("inherit: `rows` must have one value for each row".to_string());
+        }
+        if let Some(row) = teams.iter().position(|team| team.len() != self.from.len()) {
+            return invalid(format!(
+                "row {row}: the team must have {} players (inherit)",
+                self.from.len()
+            ));
+        }
+        if self
+            .by_sigma
+            .is_some_and(|(start, floor)| !(floor >= 0.0 && start > floor && start.is_finite()))
+        {
+            return invalid(
+                "inherit: `by_sigma` must be (start, floor) with start > floor >= 0".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// 時系列に並んだ試合を先頭から順に更新し、`players` を書き換える。
 ///
 /// 1 行は「ある試合に出た 1 チーム」で、行ごとに `games` (試合の番号)・`teams` (メンバーの
@@ -16,6 +71,11 @@ use crate::rate::{Error, Rating, RatingSystem};
 ///   「そのチームにだけ出ている」として試合を計算し、チームごとの結果から得た情報を全て掛け合わせて 1 回で更新する
 ///   (同じ人を通じたチームどうしの出来の相関は、その試合の計算では無視する近似)。
 ///   その人の `sigma_add` は、同じ試合のどの行でも同じ値である事。
+///
+/// - `inherit`: `Inherit` を参照。
+/// - `periods`: 行ごとの期間の番号。同じ試合の行は同じ期間、同じ期間の行は連続している事。渡した時の戻り値は、
+///   その試合の前ではなく、その期間の最初の試合の前の強さになる (期間の中の試合の結果を含まない)。更新の進み方は変わらない。
+///   `inherit` で渡す量も、元の、期間の最初の試合の前の mu から作る。受け手の戻り値は、渡した後の値である。
 ///
 /// 戻り値は行ごとの、その試合で更新する前の強さ (並びは `teams` の行のメンバーと同じ)。
 /// 設定の tau と `sigma_add` はまだ足されていない値である。
@@ -34,8 +94,16 @@ pub fn rate_series<S: RatingSystem>(
     beta_add: Option<&[f64]>,
     weights: Option<&[Vec<f64>]>,
     shared_players: bool,
+    inherit: Option<&Inherit>,
+    periods: Option<&[usize]>,
 ) -> Result<Vec<Vec<Rating>>, Error> {
     let invalid = |message: String| Err(Error::InvalidInput(message));
+    if periods.is_some_and(|p| p.len() != games.len()) {
+        return invalid("periods must have one value for each row".to_string());
+    }
+    if let Some(inherit) = inherit {
+        inherit.check(games.len(), teams)?;
+    }
     if sigma_add.is_some_and(|s| s.len() != games.len())
         || beta_add.is_some_and(|b| b.len() != games.len())
         || weights.is_some_and(|w| w.len() != games.len())
@@ -64,6 +132,11 @@ pub fn rate_series<S: RatingSystem>(
     let mut in_game = vec![usize::MAX; players.len()];
     let mut in_row = vec![usize::MAX; players.len()];
     let mut widening = vec![0.0_f64; players.len()];
+    let mut silenced = vec![0.0_f64; players.len()];
+    let mut period_done = vec![false; periods.map_or(0, |p| p.iter().max().map_or(0, |&m| m + 1))];
+    let mut kept_in = vec![usize::MAX; players.len()];
+    let mut kept: Vec<Option<Rating>> = vec![None; players.len()];
+    let mut last_period = usize::MAX;
     let mut found: Vec<Vec<S::Evidence>> = players.iter().map(|_| Vec::new()).collect();
     let mut before: Vec<Vec<Rating>> = Vec::with_capacity(teams.len());
     let mut start = 0;
@@ -85,6 +158,7 @@ pub fn rate_series<S: RatingSystem>(
                     in_game[player] = game;
                     in_row[player] = row;
                     widening[player] = add;
+                    silenced[player] = 0.0;
                     continue;
                 }
                 if !shared_players || in_row[player] == row {
@@ -100,15 +174,100 @@ pub fn rate_series<S: RatingSystem>(
                 in_row[player] = row;
             }
         }
+        if let Some(periods) = periods {
+            let period = periods[start];
+            if periods[start..end].iter().any(|&p| p != period) {
+                return invalid(format!(
+                    "row {start}: rows of game {game} are in different periods"
+                ));
+            }
+            if period != last_period {
+                if period_done[period] {
+                    return invalid(format!(
+                        "row {start}: rows of period {period} are not consecutive"
+                    ));
+                }
+                period_done[period] = true;
+                last_period = period;
+            }
+            for team in &teams[start..end] {
+                for &player in team {
+                    if kept_in[player] != period {
+                        kept_in[player] = period;
+                        kept[player] = Some(system.rating(&players[player]));
+                    }
+                }
+            }
+        }
+        if let Some(inherit) = inherit {
+            for (row, team) in teams.iter().enumerate().take(end).skip(start) {
+                if inherit.rows[row] {
+                    let handed: f64 = inherit
+                        .sources()
+                        .map(|(position, share)| {
+                            let source = team[position];
+                            share
+                                * kept[source]
+                                    .map_or_else(|| system.rating(&players[source]).mu, |r| r.mu)
+                        })
+                        .sum();
+                    let receiver = team[inherit.to];
+                    players[receiver] = system.shifted(&players[receiver], handed);
+                    if periods.is_some() {
+                        kept[receiver] = Some(system.rating(&players[receiver]));
+                    }
+                }
+            }
+            for team in &teams[start..end] {
+                for (position, _) in inherit.sources() {
+                    silenced[team[position]] = system.rating(&players[team[position]]).mu;
+                }
+            }
+        }
         let groups: Vec<Vec<S::Player>> = teams[start..end]
             .iter()
             .map(|t| t.iter().map(|&p| players[p].clone()).collect())
             .collect();
         let rows = start..end;
+        let playing: Option<Vec<Vec<S::Player>>> = inherit.map(|_| {
+            teams[start..end]
+                .iter()
+                .map(|t| {
+                    t.iter()
+                        .map(|&p| system.shifted(&players[p], -silenced[p]))
+                        .collect()
+                })
+                .collect()
+        });
+        let scaled: Option<Vec<Vec<f64>>> = inherit.and_then(|inherit| {
+            let (start_sigma, floor_sigma) = inherit.by_sigma?;
+            Some(
+                rows.clone()
+                    .zip(&groups)
+                    .map(|(row, group)| {
+                        let sigma = system.rating(&group[inherit.to]).sigma;
+                        let left = (sigma * sigma - floor_sigma * floor_sigma)
+                            / (start_sigma * start_sigma - floor_sigma * floor_sigma);
+                        (0..group.len())
+                            .map(|position| {
+                                let given = weights.map_or(1.0, |w| w[row][position]);
+                                if inherit.from[position] == 0.0 {
+                                    given
+                                } else {
+                                    given * left.clamp(0.0, 1.0)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            )
+        });
         let game_evidence = system.game(
-            &groups,
+            playing.as_deref().unwrap_or(&groups),
             Some(&ranks[rows.clone()]),
-            weights.map(|w| &w[rows.clone()]),
+            scaled
+                .as_deref()
+                .or_else(|| weights.map(|w| &w[rows.clone()])),
             min_delta,
             sigma_add.map(|s| &s[rows.clone()]),
             beta_add.map(|b| &b[rows.clone()]),
@@ -129,17 +288,24 @@ pub fn rate_series<S: RatingSystem>(
         for team in &teams[start..end] {
             for &player in team {
                 if !found[player].is_empty() {
-                    players[player] =
-                        system.updated(&players[player], widening[player], &found[player]);
+                    players[player] = if silenced[player] == 0.0 {
+                        system.updated(&players[player], widening[player], &found[player])
+                    } else {
+                        let apart = system.shifted(&players[player], -silenced[player]);
+                        let updated = system.updated(&apart, widening[player], &found[player]);
+                        system.shifted(&updated, silenced[player])
+                    };
                     found[player].clear();
                 }
             }
         }
-        before.extend(
-            groups
+        before.extend(groups.iter().zip(&teams[start..end]).map(|(group, team)| {
+            group
                 .iter()
-                .map(|group| group.iter().map(|player| system.rating(player)).collect()),
-        );
+                .zip(team)
+                .map(|(player, &number)| kept[number].unwrap_or_else(|| system.rating(player)))
+                .collect()
+        }));
         start = end;
     }
     Ok(before)

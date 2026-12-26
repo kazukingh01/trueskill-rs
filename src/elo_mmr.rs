@@ -249,6 +249,16 @@ impl RatingSystem for EloMmr {
         }
     }
 
+    fn shifted(&self, player: &Player, by: f64) -> Player {
+        let mut shifted = player.clone();
+        shifted.normal_mu += by;
+        shifted.mu += by;
+        for term in &mut shifted.terms {
+            term.performance += by;
+        }
+        shifted
+    }
+
     /// 手順は次の通り。`min_delta` は参加の度合いの下限にだけ使う。
     ///
     /// 1. チームの強さを 1 つの分布にまとめる: 平均 Σ w μ、強さの分散 Σ w² σ² (σ は tau と `sigma_add` を足した後)、

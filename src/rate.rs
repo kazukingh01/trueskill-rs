@@ -280,6 +280,9 @@ pub trait RatingSystem {
     /// プレイヤーの今の強さ。設定の tau は足されていない。
     fn rating(&self, player: &Self::Player) -> Rating;
 
+    /// 強さの分布の全体を `by` だけずらしたプレイヤー (sigma は変わらない)。
+    fn shifted(&self, player: &Self::Player, by: f64) -> Self::Player;
+
     /// 1 回の勝負。戻り値は `groups` と同じ並び・同じ形。引数の意味は `rate_adjusted` と同じ。
     fn game(
         &self,
@@ -428,6 +431,13 @@ impl RatingSystem for TrueSkill {
 
     fn rating(&self, player: &Rating) -> Rating {
         *player
+    }
+
+    fn shifted(&self, player: &Rating, by: f64) -> Rating {
+        Rating {
+            mu: player.mu + by,
+            sigma: player.sigma,
+        }
     }
 
     /// 複数のチームに出たプレイヤーは、チームごとの結果から得た情報 (更新後 ÷ 更新前) を全て掛け合わせる

@@ -139,7 +139,20 @@ impl PyTrueSkill {
     /// 計算では無視する近似)。その player の sigma_add は、同じ試合のどの行でも同じ値である事。
     /// 実際に複数のチームに出ている player がいた時は UserWarning を出す。
     /// 既定 (False) では、同じ player_id が 1 試合に 2 回出るとエラーにする。
-    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false))]
+    /// inherit は、チームの一部のメンバー (元) の強さを、別のメンバー (受け手) の始めの強さへ渡す指定 (dict)。
+    /// 元は「受け手がどれだけ強く始まるか」を表す値 (親・所属など) として扱う。
+    /// - "to": 受け手の、チームの中の位置。
+    /// - "from": 位置ごとの、渡す割合 (0 の位置は元ではない)。teams の全ての行がこの長さである事。
+    /// - "rows": 行ごとの bool。True の行では、試合の前に、受け手の mu に Σ from × 元の mu を足す。
+    /// - "by_sigma": 省略可。(始めの sigma, 底の sigma)。元の参加の度合い (weights) に
+    ///   (受け手の今の sigma² − 底²) ÷ (始め² − 底²) を 0〜1 に収めて掛ける (sigma は tau・sigma_add を足す前)。
+    /// 元の mu は、どの行でもチームの強さの平均に足さない (受け手に渡し済みのため)。sigma はチームの分散に入り、
+    /// 結果からの更新は参加の度合いに応じて受ける。before に入る元の (mu, sigma) は、元そのものの値。
+    /// periods は、行ごとの期間 (hash できる値。節・日など)。同じ試合の行は同じ期間、同じ期間の行は連続している事。
+    /// 渡した時の before は、その試合の前ではなく、その期間の最初の試合の前の (mu, sigma) になる
+    /// (同じ期間の中の試合の結果を含まない)。更新の進み方と、最後の強さは変わらない。
+    /// inherit で渡す量も、元の、期間の最初の試合の前の mu から作る。受け手の before は、渡した後の値。
+    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false, inherit=None, periods=None))]
     #[allow(clippy::too_many_arguments)]
     fn rate_series<'py>(
         &self,
@@ -154,6 +167,8 @@ impl PyTrueSkill {
         beta_add: Option<&Bound<'py, PyAny>>,
         weights: Option<&Bound<'py, PyAny>>,
         shared_players: bool,
+        inherit: Option<&Bound<'py, PyDict>>,
+        periods: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         rate_series_with(
             py,
@@ -169,6 +184,8 @@ impl PyTrueSkill {
             beta_add,
             weights,
             shared_players,
+            inherit,
+            periods,
             |_, _| Ok(()),
         )
     }
@@ -196,6 +213,56 @@ fn rate_with<S: RatingSystem + Sync>(
 
 /// `rate_series` の本体。`env` はどの仕組みで更新するか、`start` は `ratings` に無い player の (mu, sigma)。
 /// `prepare` は、更新を始める前に (行ごとのメンバーの番号, 番号ごとの player) を受けて player を整える。
+/// `rate_series` の inherit (dict) の中身。
+struct Inheriting {
+    to: usize,
+    from: Vec<f64>,
+    rows: Vec<bool>,
+    by_sigma: Option<(f64, f64)>,
+}
+
+impl Inheriting {
+    const KEYS: [&'static str; 4] = ["to", "from", "rows", "by_sigma"];
+
+    fn extract(given: &Bound<'_, PyDict>) -> PyResult<Self> {
+        for key in given.keys() {
+            let key: String = key.extract()?;
+            if !Self::KEYS.contains(&key.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "inherit: unknown key {key:?} (keys: {:?})",
+                    Self::KEYS
+                )));
+            }
+        }
+        let required = |key: &str| {
+            given
+                .get_item(key)?
+                .ok_or_else(|| PyValueError::new_err(format!("inherit: {key:?} is required")))
+        };
+        Ok(Inheriting {
+            to: required("to")?.extract()?,
+            from: required("from")?.extract()?,
+            rows: required("rows")?
+                .try_iter()?
+                .map(|value| value?.extract())
+                .collect::<PyResult<_>>()?,
+            by_sigma: match given.get_item("by_sigma")? {
+                Some(value) if !value.is_none() => Some(value.extract()?),
+                _ => None,
+            },
+        })
+    }
+
+    fn borrowed(&self) -> series::Inherit<'_> {
+        series::Inherit {
+            to: self.to,
+            from: &self.from,
+            rows: &self.rows,
+            by_sigma: self.by_sigma,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rate_series_with<'py, S: RatingSystem + Sync>(
     py: Python<'py>,
@@ -211,6 +278,8 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
     beta_add: Option<&Bound<'py, PyAny>>,
     weights: Option<&Bound<'py, PyAny>>,
     shared_players: bool,
+    inherit: Option<&Bound<'py, PyDict>>,
+    periods: Option<&Bound<'py, PyAny>>,
     prepare: impl FnOnce(&[Vec<usize>], &mut [S::Player]) -> PyResult<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let game_numbers = Numbering::new(py);
@@ -267,6 +336,15 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
             1,
         )?;
     }
+    let inherit = inherit.map(Inheriting::extract).transpose()?;
+    let period_numbers = Numbering::new(py);
+    let periods: Option<Vec<usize>> = periods
+        .map(|rows| {
+            rows.try_iter()?
+                .map(|period| period_numbers.of(&period?))
+                .collect::<PyResult<_>>()
+        })
+        .transpose()?;
     let before = py.detach(|| {
         series::rate_series(
             env,
@@ -279,6 +357,8 @@ fn rate_series_with<'py, S: RatingSystem + Sync>(
             beta_add.as_deref(),
             weights.as_deref(),
             shared_players,
+            inherit.as_ref().map(Inheriting::borrowed).as_ref(),
+            periods.as_deref(),
         )
     })?;
     let result = PyDict::new(py);
@@ -433,7 +513,7 @@ impl PyEloMmr {
     ///             sigma_add=None, beta_add=None, weights=None, shared_players=False)
     ///
     /// `TrueSkill.rate_series` と同じ引数・同じ戻り値。
-    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false))]
+    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false, inherit=None, periods=None))]
     #[allow(clippy::too_many_arguments)]
     fn rate_series<'py>(
         &self,
@@ -448,6 +528,8 @@ impl PyEloMmr {
         beta_add: Option<&Bound<'py, PyAny>>,
         weights: Option<&Bound<'py, PyAny>>,
         shared_players: bool,
+        inherit: Option<&Bound<'py, PyDict>>,
+        periods: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         rate_series_with(
             py,
@@ -463,6 +545,8 @@ impl PyEloMmr {
             beta_add,
             weights,
             shared_players,
+            inherit,
+            periods,
             |members, players| self.limit_history(members, players),
         )
     }
