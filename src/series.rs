@@ -10,13 +10,19 @@ use crate::rate::{Error, Rating, RatingSystem};
 ///   sigma はチームの分散に入り、結果からの更新は参加の度合い (`weights`) に応じて受ける。
 /// - `by_sigma` が (始めの sigma, 底の sigma) の時、元の参加の度合いに
 ///   (受け手の今の sigma² − 底²) ÷ (始め² − 底²) を 0〜1 に収めて掛ける (受け手の sigma は、tau と `sigma_add` を足す前の値)。
+/// - `follow` が有る時、`follow[位置]` が 0 でない元は、受け手に渡した後に動いたぶんをチームの強さの平均に足す。
+///   足す量は Σ `follow[位置]` × 元の参加の度合い (`by_sigma` を掛けた後) × (元の今の mu − 受け手に渡した時の元の mu)。
+///   受け手がこの呼び出しの中で渡されていない行と、その位置の元が渡した時と別のメンバーの行では、その元のぶんは 0。
+///   受け手は、同じ試合の 2 つの行に出てこない事。
 ///
 /// 全ての行のチームは `from` と同じ長さである事。`from[to]` は 0、`rows` は行の数、始めの sigma > 底の sigma ≥ 0 である事。
+/// `follow` は `from` と同じ長さで、`from` が 0 の位置は 0 である事。
 pub struct Inherit<'a> {
     pub to: usize,
     pub from: &'a [f64],
     pub rows: &'a [bool],
     pub by_sigma: Option<(f64, f64)>,
+    pub follow: Option<&'a [f64]>,
 }
 
 impl Inherit<'_> {
@@ -44,6 +50,18 @@ impl Inherit<'_> {
                 "row {row}: the team must have {} players (inherit)",
                 self.from.len()
             ));
+        }
+        if self.follow.is_some_and(|follow| {
+            follow.len() != self.from.len()
+                || follow
+                    .iter()
+                    .zip(self.from)
+                    .any(|(rate, &share)| !rate.is_finite() || (share == 0.0 && *rate != 0.0))
+        }) {
+            return invalid(
+                "inherit: `follow` must be finite, as long as `from`, and 0 where `from` is 0"
+                    .to_string(),
+            );
         }
         if self
             .by_sigma
@@ -133,6 +151,10 @@ pub fn rate_series<S: RatingSystem>(
     let mut in_row = vec![usize::MAX; players.len()];
     let mut widening = vec![0.0_f64; players.len()];
     let mut silenced = vec![0.0_f64; players.len()];
+    let following = inherit.and_then(|inherit| inherit.follow);
+    let mut handed_at: Vec<Option<Vec<(usize, f64)>>> =
+        vec![None; following.map_or(0, |_| players.len())];
+    let mut followed_in = vec![usize::MAX; following.map_or(0, |_| players.len())];
     let mut period_done = vec![false; periods.map_or(0, |p| p.iter().max().map_or(0, |&m| m + 1))];
     let mut kept_in = vec![usize::MAX; players.len()];
     let mut kept: Vec<Option<Rating>> = vec![None; players.len()];
@@ -202,16 +224,22 @@ pub fn rate_series<S: RatingSystem>(
         if let Some(inherit) = inherit {
             for (row, team) in teams.iter().enumerate().take(end).skip(start) {
                 if inherit.rows[row] {
+                    let given: Vec<(usize, f64)> = team
+                        .iter()
+                        .map(|&source| {
+                            let mu = kept[source]
+                                .map_or_else(|| system.rating(&players[source]).mu, |r| r.mu);
+                            (source, mu)
+                        })
+                        .collect();
                     let handed: f64 = inherit
                         .sources()
-                        .map(|(position, share)| {
-                            let source = team[position];
-                            share
-                                * kept[source]
-                                    .map_or_else(|| system.rating(&players[source]).mu, |r| r.mu)
-                        })
+                        .map(|(position, share)| share * given[position].1)
                         .sum();
                     let receiver = team[inherit.to];
+                    if following.is_some() {
+                        handed_at[receiver] = Some(given);
+                    }
                     players[receiver] = system.shifted(&players[receiver], handed);
                     if periods.is_some() {
                         kept[receiver] = Some(system.rating(&players[receiver]));
@@ -229,16 +257,6 @@ pub fn rate_series<S: RatingSystem>(
             .map(|t| t.iter().map(|&p| players[p].clone()).collect())
             .collect();
         let rows = start..end;
-        let playing: Option<Vec<Vec<S::Player>>> = inherit.map(|_| {
-            teams[start..end]
-                .iter()
-                .map(|t| {
-                    t.iter()
-                        .map(|&p| system.shifted(&players[p], -silenced[p]))
-                        .collect()
-                })
-                .collect()
-        });
         let scaled: Option<Vec<Vec<f64>>> = inherit.and_then(|inherit| {
             let (start_sigma, floor_sigma) = inherit.by_sigma?;
             Some(
@@ -261,6 +279,44 @@ pub fn rate_series<S: RatingSystem>(
                     })
                     .collect(),
             )
+        });
+        if let (Some(inherit), Some(follow)) = (inherit, following) {
+            for (index, (row, team)) in rows.clone().zip(&teams[start..end]).enumerate() {
+                let receiver = team[inherit.to];
+                let Some(given) = &handed_at[receiver] else {
+                    continue;
+                };
+                if followed_in[receiver] == game {
+                    return invalid(format!(
+                        "row {row}: the receiver appears twice in game {game} (inherit follow)"
+                    ));
+                }
+                let moved: f64 = inherit
+                    .sources()
+                    .filter(|&(position, _)| given[position].0 == team[position])
+                    .map(|(position, _)| {
+                        let used = scaled.as_ref().map_or_else(
+                            || weights.map_or(1.0, |w| w[row][position]),
+                            |s| s[index][position],
+                        );
+                        follow[position]
+                            * used
+                            * (system.rating(&players[team[position]]).mu - given[position].1)
+                    })
+                    .sum();
+                followed_in[receiver] = game;
+                silenced[receiver] = -moved;
+            }
+        }
+        let playing: Option<Vec<Vec<S::Player>>> = inherit.map(|_| {
+            teams[start..end]
+                .iter()
+                .map(|t| {
+                    t.iter()
+                        .map(|&p| system.shifted(&players[p], -silenced[p]))
+                        .collect()
+                })
+                .collect()
         });
         let game_evidence = system.game(
             playing.as_deref().unwrap_or(&groups),

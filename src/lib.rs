@@ -146,6 +146,9 @@ impl PyTrueSkill {
     /// - "rows": 行ごとの bool。True の行では、試合の前に、受け手の mu に Σ from × 元の mu を足す。
     /// - "by_sigma": 省略可。(始めの sigma, 底の sigma)。元の参加の度合い (weights) に
     ///   (受け手の今の sigma² − 底²) ÷ (始め² − 底²) を 0〜1 に収めて掛ける (sigma は tau・sigma_add を足す前)。
+    /// - "follow": 省略可。位置ごとの率 (from が 0 の位置は 0)。0 でない元は、受け手に渡した後に動いたぶん
+    ///   率 × 元の参加の度合い (by_sigma を掛けた後) × (元の今の mu − 受け手に渡した時の元の mu) を、チームの強さの平均に足す。
+    ///   受け手がこの呼び出しの中で渡されていない行と、その位置の元が渡した時と別のメンバーの行では 0。受け手は同じ試合に 2 回出てこない事。
     /// 元の mu は、どの行でもチームの強さの平均に足さない (受け手に渡し済みのため)。sigma はチームの分散に入り、
     /// 結果からの更新は参加の度合いに応じて受ける。before に入る元の (mu, sigma) は、元そのものの値。
     /// periods は、行ごとの期間 (hash できる値。節・日など)。同じ試合の行は同じ期間、同じ期間の行は連続している事。
@@ -219,10 +222,11 @@ struct Inheriting {
     from: Vec<f64>,
     rows: Vec<bool>,
     by_sigma: Option<(f64, f64)>,
+    follow: Option<Vec<f64>>,
 }
 
 impl Inheriting {
-    const KEYS: [&'static str; 4] = ["to", "from", "rows", "by_sigma"];
+    const KEYS: [&'static str; 5] = ["to", "from", "rows", "by_sigma", "follow"];
 
     fn extract(given: &Bound<'_, PyDict>) -> PyResult<Self> {
         for key in given.keys() {
@@ -250,6 +254,10 @@ impl Inheriting {
                 Some(value) if !value.is_none() => Some(value.extract()?),
                 _ => None,
             },
+            follow: match given.get_item("follow")? {
+                Some(value) if !value.is_none() => Some(value.extract()?),
+                _ => None,
+            },
         })
     }
 
@@ -259,6 +267,7 @@ impl Inheriting {
             from: &self.from,
             rows: &self.rows,
             by_sigma: self.by_sigma,
+            follow: self.follow.as_deref(),
         }
     }
 }
