@@ -34,7 +34,7 @@ pub enum Error {
     FloatingPointAt { row: usize },
 }
 
-fn invalid<T>(message: impl Into<String>) -> Result<T, Error> {
+pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T, Error> {
     Err(Error::InvalidInput(message.into()))
 }
 
@@ -263,30 +263,50 @@ impl Graph {
     }
 }
 
-impl TrueSkill {
-    /// 順位から各プレイヤーの強さを更新する。戻り値は `rating_groups` と同じ並び・同じ形。
-    ///
-    /// - `rating_groups`: チームごとのプレイヤー。2 チーム以上、各チーム 1 人以上。
-    /// - `ranks`: チームごとの順位 (小さいほど上位、同じ値は引き分け)。None は `rating_groups` の並び順。
-    /// - `weights`: プレイヤーごとの参加の度合い。None は全員 1。`min_delta` 未満は `min_delta` に上げる。
-    /// - `min_delta`: 反復を止める変化の大きさ。0 より大きい事。反復は最大 10 回。
-    pub fn rate(
+/// 順位から強さを更新する仕組み。`TrueSkill` と `EloMmr` が同じ形で呼べる。
+///
+/// 1 回の勝負は `game` で「メンバーごとの、その勝負から分かった事」にし、`updated` でプレイヤーに反映する。
+/// 2 つに分けてあるのは、同じプレイヤーが 1 つの勝負の複数のチームに出る時に、チームごとの分かった事をまとめて
+/// 1 回で反映するため (`series::rate_series` の shared_players)。
+pub trait RatingSystem {
+    /// プレイヤー 1 人ぶんの、更新をまたいで持つ値。
+    type Player: Clone + Send;
+    /// 1 回の勝負で、あるチームのメンバーについて分かった事。
+    type Evidence;
+
+    /// 強さ (μ, σ) から始めるプレイヤー。
+    fn player(&self, rating: Rating) -> Self::Player;
+
+    /// プレイヤーの今の強さ。設定の tau は足されていない。
+    fn rating(&self, player: &Self::Player) -> Rating;
+
+    /// 1 回の勝負。戻り値は `groups` と同じ並び・同じ形。引数の意味は `rate_adjusted` と同じ。
+    fn game(
         &self,
-        rating_groups: &[Vec<Rating>],
+        groups: &[Vec<Self::Player>],
         ranks: Option<&[f64]>,
         weights: Option<&[Vec<f64>]>,
         min_delta: f64,
-    ) -> Result<Vec<Vec<Rating>>, Error> {
-        self.rate_adjusted(rating_groups, ranks, weights, min_delta, None, None)
-    }
+        sigma_add: Option<&[Vec<f64>]>,
+        beta_add: Option<&[f64]>,
+    ) -> Result<Vec<Vec<Self::Evidence>>, Error>;
+
+    /// `game` で分かった事を反映したプレイヤー。`evidence` はそのプレイヤーが出たチームごとに 1 つ (1 つ以上)、
+    /// `sigma_add` はその勝負で `game` に渡した値。
+    fn updated(
+        &self,
+        player: &Self::Player,
+        sigma_add: f64,
+        evidence: &[Self::Evidence],
+    ) -> Self::Player;
 
     /// `rate` に、この 1 回の勝負だけの調整を足したもの。どちらも標準偏差で、0 以上の有限の値である事。
     ///
     /// - `sigma_add`: プレイヤーごと (`rating_groups` と同じ形)。更新の前にそのプレイヤーの強さの σ に足す
     ///   (分散の和。設定の tau と同じ扱い)。広がった分は更新後の σ に残る。
     /// - `beta_add`: チームごと。その勝負でのチームの出来のぶれに足す (分散の和)。強さの σ には足さず、
-    ///   結果がそのチームと相手の両方に効く度合いが下がる。引き分けの幅 (draw_probability) には影響しない。
-    pub fn rate_adjusted(
+    ///   結果がそのチームと相手の両方に効く度合いが下がる。
+    fn rate_adjusted(
         &self,
         rating_groups: &[Vec<Rating>],
         ranks: Option<&[f64]>,
@@ -295,57 +315,158 @@ impl TrueSkill {
         sigma_add: Option<&[Vec<f64>]>,
         beta_add: Option<&[f64]>,
     ) -> Result<Vec<Vec<Rating>>, Error> {
-        if rating_groups.len() < 2 {
-            return invalid("need multiple rating groups");
-        }
-        if rating_groups.iter().any(Vec::is_empty) {
-            return invalid("each group must contain multiple ratings");
-        }
-        if min_delta.is_nan() || min_delta <= 0.0 {
-            return invalid("min_delta must be greater than 0");
-        }
-        let teams = rating_groups.len();
-        let ranks: Vec<f64> = match ranks {
-            None => (0..teams).map(|x| x as f64).collect(),
-            Some(ranks) if ranks.len() != teams => return invalid("wrong ranks"),
-            Some(ranks) if ranks.iter().any(|r| r.is_nan()) => {
-                return invalid("ranks must not be NaN");
-            }
-            Some(ranks) => ranks.to_vec(),
-        };
-        if let Some(weights) = weights {
-            let same_shape = weights.len() == teams
-                && weights
+        let groups: Vec<Vec<Self::Player>> = rating_groups
+            .iter()
+            .map(|group| group.iter().map(|&rating| self.player(rating)).collect())
+            .collect();
+        let evidence = self.game(&groups, ranks, weights, min_delta, sigma_add, beta_add)?;
+        Ok(groups
+            .iter()
+            .zip(evidence)
+            .enumerate()
+            .map(|(t, (group, found))| {
+                group
                     .iter()
-                    .zip(rating_groups)
-                    .all(|(w, g)| w.len() == g.len());
-            if !same_shape {
-                return invalid("weights must have the same shape as rating_groups");
-            }
-        }
-        let addable = |value: &f64| value.is_finite() && *value >= 0.0;
-        if let Some(sigma_add) = sigma_add {
-            let same_shape = sigma_add.len() == teams
-                && sigma_add
-                    .iter()
-                    .zip(rating_groups)
-                    .all(|(s, g)| s.len() == g.len());
-            if !same_shape {
-                return invalid("sigma_add must have the same shape as rating_groups");
-            }
-            if !sigma_add.iter().flatten().all(addable) {
-                return invalid("sigma_add must be finite and not negative");
-            }
-        }
-        if let Some(beta_add) = beta_add {
-            if beta_add.len() != teams {
-                return invalid("beta_add must have one value for each rating group");
-            }
-            if !beta_add.iter().all(addable) {
-                return invalid("beta_add must be finite and not negative");
-            }
-        }
+                    .zip(found)
+                    .enumerate()
+                    .map(|(i, (player, one))| {
+                        let add = sigma_add.map_or(0.0, |s| s[t][i]);
+                        self.rating(&self.updated(player, add, &[one]))
+                    })
+                    .collect()
+            })
+            .collect())
+    }
 
+    /// 順位から各プレイヤーの強さを更新する。戻り値は `rating_groups` と同じ並び・同じ形。
+    ///
+    /// - `rating_groups`: チームごとのプレイヤー。2 チーム以上、各チーム 1 人以上。
+    /// - `ranks`: チームごとの順位 (小さいほど上位、同じ値は引き分け)。None は `rating_groups` の並び順。
+    /// - `weights`: プレイヤーごとの参加の度合い。None は全員 1。`min_delta` 未満は `min_delta` に上げる。
+    /// - `min_delta`: 0 より大きい事。
+    fn rate(
+        &self,
+        rating_groups: &[Vec<Rating>],
+        ranks: Option<&[f64]>,
+        weights: Option<&[Vec<f64>]>,
+        min_delta: f64,
+    ) -> Result<Vec<Vec<Rating>>, Error> {
+        self.rate_adjusted(rating_groups, ranks, weights, min_delta, None, None)
+    }
+}
+
+/// `RatingSystem::rate_adjusted` の引数を確かめ、チームごとの順位を返す (`ranks` が None なら並び順)。
+pub(crate) fn checked_ranks<T>(
+    rating_groups: &[Vec<T>],
+    ranks: Option<&[f64]>,
+    weights: Option<&[Vec<f64>]>,
+    min_delta: f64,
+    sigma_add: Option<&[Vec<f64>]>,
+    beta_add: Option<&[f64]>,
+) -> Result<Vec<f64>, Error> {
+    if rating_groups.len() < 2 {
+        return invalid("need multiple rating groups");
+    }
+    if rating_groups.iter().any(Vec::is_empty) {
+        return invalid("each group must contain multiple ratings");
+    }
+    if min_delta.is_nan() || min_delta <= 0.0 {
+        return invalid("min_delta must be greater than 0");
+    }
+    let teams = rating_groups.len();
+    let ranks: Vec<f64> = match ranks {
+        None => (0..teams).map(|x| x as f64).collect(),
+        Some(ranks) if ranks.len() != teams => return invalid("wrong ranks"),
+        Some(ranks) if ranks.iter().any(|r| r.is_nan()) => {
+            return invalid("ranks must not be NaN");
+        }
+        Some(ranks) => ranks.to_vec(),
+    };
+    if let Some(weights) = weights {
+        let same_shape = weights.len() == teams
+            && weights
+                .iter()
+                .zip(rating_groups)
+                .all(|(w, g)| w.len() == g.len());
+        if !same_shape {
+            return invalid("weights must have the same shape as rating_groups");
+        }
+    }
+    let addable = |value: &f64| value.is_finite() && *value >= 0.0;
+    if let Some(sigma_add) = sigma_add {
+        let same_shape = sigma_add.len() == teams
+            && sigma_add
+                .iter()
+                .zip(rating_groups)
+                .all(|(s, g)| s.len() == g.len());
+        if !same_shape {
+            return invalid("sigma_add must have the same shape as rating_groups");
+        }
+        if !sigma_add.iter().flatten().all(addable) {
+            return invalid("sigma_add must be finite and not negative");
+        }
+    }
+    if let Some(beta_add) = beta_add {
+        if beta_add.len() != teams {
+            return invalid("beta_add must have one value for each rating group");
+        }
+        if !beta_add.iter().all(addable) {
+            return invalid("beta_add must be finite and not negative");
+        }
+    }
+    Ok(ranks)
+}
+
+impl RatingSystem for TrueSkill {
+    type Player = Rating;
+    /// そのチームの結果だけを見た時の、更新後の強さ。
+    type Evidence = Rating;
+
+    fn player(&self, rating: Rating) -> Rating {
+        rating
+    }
+
+    fn rating(&self, player: &Rating) -> Rating {
+        *player
+    }
+
+    /// 複数のチームに出たプレイヤーは、チームごとの結果から得た情報 (更新後 ÷ 更新前) を全て掛け合わせる
+    /// (同じプレイヤーを通じたチームどうしの出来の相関は無視する近似)。
+    fn updated(&self, player: &Rating, sigma_add: f64, evidence: &[Rating]) -> Rating {
+        if let [only] = evidence {
+            return *only;
+        }
+        let sigma =
+            (player.sigma * player.sigma + self.tau * self.tau + sigma_add * sigma_add).sqrt();
+        let prior = Gaussian::from_mu_sigma(player.mu, sigma);
+        let merged = evidence.iter().fold(prior, |merged, rating| {
+            merged * (Gaussian::from_mu_sigma(rating.mu, rating.sigma) / prior)
+        });
+        Rating {
+            mu: merged.mu(),
+            sigma: merged.sigma(),
+        }
+    }
+
+    /// 反復は最大 10 回 (`min_delta` は反復を止める変化の大きさ)。`beta_add` は引き分けの幅 (draw_probability) には影響しない。
+    fn game(
+        &self,
+        rating_groups: &[Vec<Rating>],
+        ranks: Option<&[f64]>,
+        weights: Option<&[Vec<f64>]>,
+        min_delta: f64,
+        sigma_add: Option<&[Vec<f64>]>,
+        beta_add: Option<&[f64]>,
+    ) -> Result<Vec<Vec<Rating>>, Error> {
+        let ranks = checked_ranks(
+            rating_groups,
+            ranks,
+            weights,
+            min_delta,
+            sigma_add,
+            beta_add,
+        )?;
+        let teams = rating_groups.len();
         let mut order: Vec<usize> = (0..teams).collect();
         order.sort_by(|&a, &b| ranks[a].total_cmp(&ranks[b]));
         let mut priors = Vec::new();

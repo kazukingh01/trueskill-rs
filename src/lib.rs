@@ -1,5 +1,6 @@
-//! TrueSkill の Rust 実装と、その Python 拡張モジュール `trueskill_rs`。
+//! TrueSkill と Elo-MMR の Rust 実装と、その Python 拡張モジュール `trueskill_rs`。
 
+pub mod elo_mmr;
 pub mod gaussian;
 pub mod rate;
 pub mod series;
@@ -8,7 +9,7 @@ use pyo3::exceptions::{PyFloatingPointError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::rate::{Error, Rating};
+use crate::rate::{Error, Rating, RatingSystem};
 
 impl From<Error> for PyErr {
     fn from(error: Error) -> PyErr {
@@ -107,17 +108,7 @@ impl PyTrueSkill {
         weights: Option<Vec<Vec<f64>>>,
         min_delta: f64,
     ) -> PyResult<Vec<Vec<(f64, f64)>>> {
-        let env = self.env();
-        let groups: Vec<Vec<Rating>> = rating_groups
-            .iter()
-            .map(|g| g.iter().map(|&(mu, sigma)| Rating { mu, sigma }).collect())
-            .collect();
-        let rated =
-            py.detach(|| env.rate(&groups, ranks.as_deref(), weights.as_deref(), min_delta))?;
-        Ok(rated
-            .into_iter()
-            .map(|g| g.into_iter().map(|r| (r.mu, r.sigma)).collect())
-            .collect())
+        rate_with(py, &self.env(), rating_groups, ranks, weights, min_delta)
     }
 
     /// rate_series(match_ids, teams, ranks, ratings=None, min_delta=0.0001, return_before=False,
@@ -164,86 +155,249 @@ impl PyTrueSkill {
         weights: Option<&Bound<'py, PyAny>>,
         shared_players: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let env = self.env();
-        let game_numbers = Numbering::new(py);
-        let games: Vec<usize> = match_ids
-            .try_iter()?
-            .map(|m| game_numbers.of(&m?))
-            .collect::<PyResult<_>>()?;
-        let players = Numbering::new(py);
-        let mut members: Vec<Vec<usize>> = Vec::new();
-        for team in teams.try_iter()? {
-            let team = team?;
-            members.push(if team.hash().is_ok() {
-                vec![players.of(&team)?]
-            } else {
-                team.try_iter()?
-                    .map(|player| players.of(&player?))
-                    .collect::<PyResult<_>>()?
-            });
-        }
-        let ranks: Vec<f64> = ranks
-            .try_iter()?
-            .map(|r| r?.extract())
-            .collect::<PyResult<_>>()?;
-        let mut current = vec![
-            Rating {
-                mu: self.mu,
-                sigma: self.sigma
-            };
-            players.numbers.len()
-        ];
-        if let Some(ratings) = ratings {
-            for (id, n) in players.numbers.iter() {
-                if let Some(given) = ratings.get_item(&id)? {
-                    let (mu, sigma): (f64, f64) = given.extract()?;
-                    current[n.extract::<usize>()?] = Rating { mu, sigma };
-                }
+        rate_series_with(
+            py,
+            &self.env(),
+            (self.mu, self.sigma),
+            match_ids,
+            teams,
+            ranks,
+            ratings,
+            min_delta,
+            return_before,
+            sigma_add,
+            beta_add,
+            weights,
+            shared_players,
+        )
+    }
+}
+
+/// `rate` の本体。`env` はどの仕組みで更新するか。
+fn rate_with<S: RatingSystem + Sync>(
+    py: Python<'_>,
+    env: &S,
+    rating_groups: Vec<Vec<(f64, f64)>>,
+    ranks: Option<Vec<f64>>,
+    weights: Option<Vec<Vec<f64>>>,
+    min_delta: f64,
+) -> PyResult<Vec<Vec<(f64, f64)>>> {
+    let groups: Vec<Vec<Rating>> = rating_groups
+        .iter()
+        .map(|g| g.iter().map(|&(mu, sigma)| Rating { mu, sigma }).collect())
+        .collect();
+    let rated = py.detach(|| env.rate(&groups, ranks.as_deref(), weights.as_deref(), min_delta))?;
+    Ok(rated
+        .into_iter()
+        .map(|g| g.into_iter().map(|r| (r.mu, r.sigma)).collect())
+        .collect())
+}
+
+/// `rate_series` の本体。`env` はどの仕組みで更新するか、`start` は `ratings` に無い player の (mu, sigma)。
+#[allow(clippy::too_many_arguments)]
+fn rate_series_with<'py, S: RatingSystem + Sync>(
+    py: Python<'py>,
+    env: &S,
+    start: (f64, f64),
+    match_ids: &Bound<'py, PyAny>,
+    teams: &Bound<'py, PyAny>,
+    ranks: &Bound<'py, PyAny>,
+    ratings: Option<&Bound<'py, PyDict>>,
+    min_delta: f64,
+    return_before: bool,
+    sigma_add: Option<&Bound<'py, PyAny>>,
+    beta_add: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    shared_players: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let game_numbers = Numbering::new(py);
+    let games: Vec<usize> = match_ids
+        .try_iter()?
+        .map(|m| game_numbers.of(&m?))
+        .collect::<PyResult<_>>()?;
+    let players = Numbering::new(py);
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for team in teams.try_iter()? {
+        let team = team?;
+        members.push(if team.hash().is_ok() {
+            vec![players.of(&team)?]
+        } else {
+            team.try_iter()?
+                .map(|player| players.of(&player?))
+                .collect::<PyResult<_>>()?
+        });
+    }
+    let ranks: Vec<f64> = ranks
+        .try_iter()?
+        .map(|r| r?.extract())
+        .collect::<PyResult<_>>()?;
+    let mut current = vec![
+        env.player(Rating {
+            mu: start.0,
+            sigma: start.1
+        });
+        players.numbers.len()
+    ];
+    if let Some(ratings) = ratings {
+        for (id, n) in players.numbers.iter() {
+            if let Some(given) = ratings.get_item(&id)? {
+                let (mu, sigma): (f64, f64) = given.extract()?;
+                current[n.extract::<usize>()?] = env.player(Rating { mu, sigma });
             }
         }
-        let sigma_add = sigma_add.map(per_member).transpose()?;
-        let weights = weights.map(per_member).transpose()?;
-        let beta_add: Option<Vec<f64>> = beta_add
-            .map(|rows| {
-                rows.try_iter()?
-                    .map(|value| value?.extract())
-                    .collect::<PyResult<_>>()
-            })
-            .transpose()?;
-        if shared_players && has_shared_player(&games, &members, players.numbers.len()) {
-            PyErr::warn(
-                py,
-                &py.get_type::<PyUserWarning>(),
-                c"rate_series: a player is in more than one team of the same game; the results of the teams are merged (shared_players=True)",
-                1,
-            )?;
+    }
+    let sigma_add = sigma_add.map(per_member).transpose()?;
+    let weights = weights.map(per_member).transpose()?;
+    let beta_add: Option<Vec<f64>> = beta_add
+        .map(|rows| {
+            rows.try_iter()?
+                .map(|value| value?.extract())
+                .collect::<PyResult<_>>()
+        })
+        .transpose()?;
+    if shared_players && has_shared_player(&games, &members, players.numbers.len()) {
+        PyErr::warn(
+            py,
+            &py.get_type::<PyUserWarning>(),
+            c"rate_series: a player is in more than one team of the same game; the results of the teams are merged (shared_players=True)",
+            1,
+        )?;
+    }
+    let before = py.detach(|| {
+        series::rate_series(
+            env,
+            &games,
+            &members,
+            &ranks,
+            &mut current,
+            min_delta,
+            sigma_add.as_deref(),
+            beta_add.as_deref(),
+            weights.as_deref(),
+            shared_players,
+        )
+    })?;
+    let result = PyDict::new(py);
+    for (id, n) in players.numbers.iter() {
+        let rating = env.rating(&current[n.extract::<usize>()?]);
+        result.set_item(id, (rating.mu, rating.sigma))?;
+    }
+    if !return_before {
+        return Ok(result.into_any());
+    }
+    let before: Vec<Vec<(f64, f64)>> = before
+        .into_iter()
+        .map(|team| team.into_iter().map(|r| (r.mu, r.sigma)).collect())
+        .collect();
+    Ok((result, before).into_pyobject(py)?.into_any())
+}
+
+/// Elo-MMR をチームに広げた設定。強さは (mu, sigma) のタプルで受け渡す。
+///
+/// 出来のぶれをロジスティック分布で置くので、強さから見て極端に外れた結果ほど、強さを動かす量が頭打ちになる。
+/// プレイヤーは 1 回の `rate_series` の中で過去の出来を覚えていて、強さは毎回、覚えている出来の全てから解き直す。
+/// `ratings` で渡した (mu, sigma) は、覚えている出来が無い所から始める。引き分けの幅は無く、同じ順位だけが引き分け。
+/// - transfer_speed: sigma を広げる時 (tau・sigma_add) に、覚えている出来を正規分布の側へまとめる速さ (論文の ρ)。0 以上。
+///   0 ならまとめずに重みだけ減らし、inf なら sigma を広げるたびに全てまとめる (出来を覚えない)。
+/// - max_history: 覚えておく出来の数。超えたら古い順に正規分布の側へまとめる。None は上限なし。
+#[pyclass(name = "EloMMR", frozen, get_all)]
+struct PyEloMmr {
+    mu: f64,
+    sigma: f64,
+    beta: f64,
+    tau: f64,
+    transfer_speed: f64,
+    max_history: Option<usize>,
+}
+
+impl PyEloMmr {
+    fn env(&self) -> elo_mmr::EloMmr {
+        elo_mmr::EloMmr {
+            mu: self.mu,
+            sigma: self.sigma,
+            beta: self.beta,
+            tau: self.tau,
+            transfer_speed: self.transfer_speed,
+            max_history: self.max_history,
         }
-        let before = py.detach(|| {
-            env.rate_series(
-                &games,
-                &members,
-                &ranks,
-                &mut current,
-                min_delta,
-                sigma_add.as_deref(),
-                beta_add.as_deref(),
-                weights.as_deref(),
-                shared_players,
-            )
-        })?;
-        let result = PyDict::new(py);
-        for (id, n) in players.numbers.iter() {
-            let rating = current[n.extract::<usize>()?];
-            result.set_item(id, (rating.mu, rating.sigma))?;
+    }
+}
+
+#[pymethods]
+impl PyEloMmr {
+    #[new]
+    #[pyo3(signature = (mu=rate::MU, sigma=rate::SIGMA, beta=rate::BETA, tau=rate::TAU, transfer_speed=1.0, max_history=None))]
+    fn new(
+        mu: f64,
+        sigma: f64,
+        beta: f64,
+        tau: f64,
+        transfer_speed: f64,
+        max_history: Option<usize>,
+    ) -> PyResult<Self> {
+        if transfer_speed.is_nan() || transfer_speed < 0.0 {
+            return Err(PyValueError::new_err("transfer_speed must not be negative"));
         }
-        if !return_before {
-            return Ok(result.into_any());
-        }
-        let before: Vec<Vec<(f64, f64)>> = before
-            .into_iter()
-            .map(|team| team.into_iter().map(|r| (r.mu, r.sigma)).collect())
-            .collect();
-        Ok((result, before).into_pyobject(py)?.into_any())
+        Ok(PyEloMmr {
+            mu,
+            sigma,
+            beta,
+            tau,
+            transfer_speed,
+            max_history,
+        })
+    }
+
+    /// rate(rating_groups, ranks=None, weights=None, min_delta=0.0001)
+    ///
+    /// `TrueSkill.rate` と同じ引数・同じ戻り値。min_delta は weights の下限にだけ使う。
+    #[pyo3(signature = (rating_groups, ranks=None, weights=None, min_delta=rate::MIN_DELTA))]
+    fn rate(
+        &self,
+        py: Python<'_>,
+        rating_groups: Vec<Vec<(f64, f64)>>,
+        ranks: Option<Vec<f64>>,
+        weights: Option<Vec<Vec<f64>>>,
+        min_delta: f64,
+    ) -> PyResult<Vec<Vec<(f64, f64)>>> {
+        rate_with(py, &self.env(), rating_groups, ranks, weights, min_delta)
+    }
+
+    /// rate_series(match_ids, teams, ranks, ratings=None, min_delta=0.0001, return_before=False,
+    ///             sigma_add=None, beta_add=None, weights=None, shared_players=False)
+    ///
+    /// `TrueSkill.rate_series` と同じ引数・同じ戻り値。
+    #[pyo3(signature = (match_ids, teams, ranks, ratings=None, min_delta=rate::MIN_DELTA, return_before=false, sigma_add=None, beta_add=None, weights=None, shared_players=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn rate_series<'py>(
+        &self,
+        py: Python<'py>,
+        match_ids: &Bound<'py, PyAny>,
+        teams: &Bound<'py, PyAny>,
+        ranks: &Bound<'py, PyAny>,
+        ratings: Option<&Bound<'py, PyDict>>,
+        min_delta: f64,
+        return_before: bool,
+        sigma_add: Option<&Bound<'py, PyAny>>,
+        beta_add: Option<&Bound<'py, PyAny>>,
+        weights: Option<&Bound<'py, PyAny>>,
+        shared_players: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        rate_series_with(
+            py,
+            &self.env(),
+            (self.mu, self.sigma),
+            match_ids,
+            teams,
+            ranks,
+            ratings,
+            min_delta,
+            return_before,
+            sigma_add,
+            beta_add,
+            weights,
+            shared_players,
+        )
     }
 }
 
@@ -263,5 +417,6 @@ fn has_shared_player(games: &[usize], teams: &[Vec<usize>], players: usize) -> b
 
 #[pymodule]
 fn trueskill_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<PyTrueSkill>()
+    module.add_class::<PyTrueSkill>()?;
+    module.add_class::<PyEloMmr>()
 }
